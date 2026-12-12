@@ -200,8 +200,8 @@ The CRD kustomization runs first (`wait: true`), apps run after (`dependsOn: rel
 | 1 | alwayson не мав доступу до x-ray | у секреті `alwayson-xray` лежала заглушка: ключ агента створюється лише після першого старту x-ray | admin-токен з логу x-ray (показується один раз) → `make alwayson-xray`: створює tenant'и, агентів і ключі, пише їх у секрети ✅ |
 | 2 | Чат alwayson: `x509: certificate signed by unknown authority` (Gemini, GitHub) | образ alwayson зібрано на голому `busybox`, у ньому немає кореневих сертифікатів; Deployment, на відміну від AX Task, не мав `SSL_CERT_FILE` | `scripts/seed.sh` створює ConfigMap `alwayson-ca`, а `releases/alwayson.yaml` (`postRenderers`) монтує його і задає `SSL_CERT_FILE` ✅ |
 | 3 | виправлення з п. 2 не доходило до кластера | кластер брав релізи з реєстру `den-vasyliev`; CI форка падав: ghcr приймає лише нижній регістр, а `github.repository` = `OlhaHrymhack/abox` | `.github/workflows/flux-push.yaml` пише шлях у нижньому регістрі; тег `v*` публікує `ghcr.io/olhahrymhack/abox/releases-ax-studio`; `tofu apply` з `TF_VAR_oci_registry` перемикає Flux на форк ✅ |
-| 4 | gh MCP: `Access denied (limited to triageagent-dev)` для `OlhaHrymhack/DevLog` | у коді alwayson зашито `AllowOwners: ["triageagent-dev"]`; готовий образ не пропускає інших власників | ⚠️ не виправлено: потрібна перезбірка образа (патч є в моїй лабі №2). Репозиторії `triageagent-dev` читаються ✅ |
-| 5 | AX Task `alwayson` не стартує, Helm у циклі install/rollback | образ alwayson опубліковано лише для `linux/amd64` (`make alwayson-publish` жорстко `--platform linux/amd64`), а atelet запускає rootfs без емуляції: `fork/exec /entrypoint.sh: exec format error` | ⚠️ не виправлено: потрібен multi-arch образ. Для порівняння, sample sandbox (`ax-runner`, multi-arch) працює ✅ |
+| 4 | gh MCP: `Access denied (limited to triageagent-dev)` для `OlhaHrymhack/DevLog` | у коді alwayson зашито `AllowOwners: ["triageagent-dev"]`; готовий образ не пропускає інших власників | образ alwayson перезібрано з `AllowOwners: ["triageagent-dev", "OlhaHrymhack"]` (патч з моєї лаби №2); у чаті gh читає `OlhaHrymhack/DevLog` ✅ |
+| 5 | AX Task `alwayson` не стартує, Helm у циклі install/rollback | образ alwayson опубліковано лише для `linux/amd64` (`make alwayson-publish` жорстко `--platform linux/amd64`), а atelet запускає rootfs без емуляції: `fork/exec /entrypoint.sh: exec format error` | образ перезібрано для `linux/arm64` і `linux/amd64` (`ghcr.io/olhahrymhack/alwayson:0.1.2`), чарт опубліковано поряд (`oci://ghcr.io/olhahrymhack/charts`) і підключено власним `HelmRepository` у `releases/alwayson.yaml`. Після цього `HelmRelease alwayson` Ready, AX Task `alwayson` Running ✅ |
 | 6 | `overlay: Unknown parameter 'lowerdir+'` | `lowerdir+` потребує ядра ≥ 6.8, а Docker Desktop 4.26 мав 6.5 | оновлено Docker Desktop (ядро 7.0.14) ✅ |
 | 7 | x-ray: `no maps registered`, порожній граф | на свіжій установці немає карти сервісів `trial-triage-services` | очікувана поведінка, на доступ не впливає (див. `releases/xray.yaml`); карту можна завантажити окремо |
 | 8 | `HelmRelease ego` не готовий | чарт `ego:0.8.3` відсутній у ghcr.io | проблема upstream |
@@ -219,6 +219,15 @@ XRAY_ADMIN_TOKEN=xat_... make alwayson-xray
 make seed                           # ConfigMap alwayson-ca та інші секрети (ідемпотентно)
 kubectl --context kind-abox -n alwayson port-forward svc/alwayson 8090   # http://localhost:8090
 
+# власний образ і чарт alwayson (потрібен `docker login ghcr.io` / `helm registry login` токеном write:packages, потім його видалити)
+git clone https://github.com/triageagent-dev/alwayson.git /tmp/alwayson-src/alwayson   # у main.go: AllowOwners + "OlhaHrymhack"
+docker buildx create --name lab4 --driver docker-container
+docker buildx build --builder lab4 --platform linux/arm64,linux/amd64 \
+  --build-context alwayson=/tmp/alwayson-src/alwayson \
+  -t ghcr.io/olhahrymhack/alwayson:0.1.2 --push alwayson/image
+helm package alwayson/chart --version 0.1.2 && helm push alwayson-0.1.2.tgz oci://ghcr.io/olhahrymhack/charts
+# обидва пакети в ghcr зробити Public (Package settings → Change visibility)
+
 # релізи з власного форка: тег v* → CI → ghcr.io/olhahrymhack/abox/releases-ax-studio
 git tag v1.10.8 && git push origin v1.10.8
 cd bootstrap && TF_VAR_oci_registry=oci://ghcr.io/olhahrymhack/abox tofu apply -auto-approve
@@ -226,8 +235,8 @@ cd bootstrap && TF_VAR_oci_registry=oci://ghcr.io/olhahrymhack/abox tofu apply -
 
 ### Перевірка: чат alwayson
 
-Запитання: k8s (pods у `devlog`), gh (`OlhaHrymhack/DevLog` і `triageagent-dev/alwayson`), x-ray (recall).
-Результат: k8s ✅; gh для `triageagent-dev` ✅; gh для `OlhaHrymhack/DevLog` ❌ (п. 4); x-ray відповідає, але порожній (п. 7).
+Запитання: k8s (pods у `devlog`), gh (`OlhaHrymhack/DevLog` і `triageagent-dev/alwayson`).
+Результат після всіх виправлень: k8s ✅; gh для `triageagent-dev` ✅; gh для `OlhaHrymhack/DevLog` ✅ (до перезбірки образа було `Access denied`, п. 4); x-ray підключений, але карт сервісів немає (п. 7).
 
 ![alwayson UI, чат](docs/lab4/alwayson-ui-chat.jpg)
 
@@ -239,7 +248,7 @@ alwayson (тріаж) і AX доповнюють одне одного: alwayson
 
 ![AX Studio: Home, завдання alwayson, simple-task і власне завдання з Studio](docs/lab4/ax-studio.png)
 
-У Studio видно три завдання: `alwayson` (на arm64 запускається, але команда всередині падає, див. п. 5), `simple-task` (sample sandbox, працює) і моє завдання `5-always-on-agent-735f`, створене кнопкою «New task» (на паузі).
+У Studio видно три завдання: `alwayson` (AX Task, Running після виправлення з п. 5), `simple-task` (sample sandbox, працює) і моє завдання `5-always-on-agent-735f`, створене кнопкою «New task» (на паузі).
 
 ### Sample sandbox (`google/ax`, `examples/simple.yaml`)
 
