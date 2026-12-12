@@ -179,6 +179,82 @@ A chart that needs a Secret nobody should commit gets it from `scripts/seed.sh`.
 
 The CRD kustomization runs first (`wait: true`), apps run after (`dependsOn: releases-crds`). This ordering is enforced by Flux and must be preserved.
 
+## Lab 4 (Always-on Agents, fwdays)
+
+Лабораторна №4: розгорнути abox, полагодити доступ always-on агента `alwayson` до x-ray та k8s/gh MCP, ознайомитися з AX і AX Studio, запустити sample sandbox. Середовище: MacBook (Apple Silicon, arm64), Docker Desktop, кластер `kind-abox`. Гілка `feat/ax-studio`, форк `OlhaHrymhack/abox`.
+
+### Що розгорнуто
+
+| Компонент | Де | Навіщо |
+|---|---|---|
+| kind-abox + Flux | `bootstrap/` (OpenTofu) | кластер і доставка релізів з OCI-реєстру |
+| x-ray | namespace `xray` | пам'ять агента (MemoryCell) і MCP |
+| alwayson | namespace `alwayson` | тріаж: слухає Warning-події кластера, відкриває issues, пам'ятає їх у x-ray, чат на Gemini |
+| AX (`ax-server`) + AX Studio v0.4.0-rc.2 | `ax-system`, <http://127.0.0.1:8080> | запуск агентів як ізольованих Task на Agent Substrate (gVisor) |
+| DevLog | namespace `devlog`, [devlog/k8s.yaml](devlog/k8s.yaml) | застосунок, за яким стежить alwayson (SQLite на PVC, live-режим, `AGENT_QUOTA=on`) |
+
+### Що було зламано і як полагоджено
+
+| # | Симптом | Причина | Виправлення |
+|---|---|---|---|
+| 1 | alwayson не мав доступу до x-ray | у секреті `alwayson-xray` лежала заглушка: ключ агента створюється лише після першого старту x-ray | admin-токен з логу x-ray (показується один раз) → `make alwayson-xray`: створює tenant'и, агентів і ключі, пише їх у секрети ✅ |
+| 2 | Чат alwayson: `x509: certificate signed by unknown authority` (Gemini, GitHub) | образ alwayson зібрано на голому `busybox`, у ньому немає кореневих сертифікатів; Deployment, на відміну від AX Task, не мав `SSL_CERT_FILE` | `scripts/seed.sh` створює ConfigMap `alwayson-ca`, а `releases/alwayson.yaml` (`postRenderers`) монтує його і задає `SSL_CERT_FILE` ✅ |
+| 3 | виправлення з п. 2 не доходило до кластера | кластер брав релізи з реєстру `den-vasyliev`; CI форка падав: ghcr приймає лише нижній регістр, а `github.repository` = `OlhaHrymhack/abox` | `.github/workflows/flux-push.yaml` пише шлях у нижньому регістрі; тег `v*` публікує `ghcr.io/olhahrymhack/abox/releases-ax-studio`; `tofu apply` з `TF_VAR_oci_registry` перемикає Flux на форк ✅ |
+| 4 | gh MCP: `Access denied (limited to triageagent-dev)` для `OlhaHrymhack/DevLog` | у коді alwayson зашито `AllowOwners: ["triageagent-dev"]`; готовий образ не пропускає інших власників | ⚠️ не виправлено: потрібна перезбірка образа (патч є в моїй лабі №2). Репозиторії `triageagent-dev` читаються ✅ |
+| 5 | AX Task `alwayson` не стартує, Helm у циклі install/rollback | образ alwayson опубліковано лише для `linux/amd64` (`make alwayson-publish` жорстко `--platform linux/amd64`), а atelet запускає rootfs без емуляції: `fork/exec /entrypoint.sh: exec format error` | ⚠️ не виправлено: потрібен multi-arch образ. Для порівняння, sample sandbox (`ax-runner`, multi-arch) працює ✅ |
+| 6 | `overlay: Unknown parameter 'lowerdir+'` | `lowerdir+` потребує ядра ≥ 6.8, а Docker Desktop 4.26 мав 6.5 | оновлено Docker Desktop (ядро 7.0.14) ✅ |
+| 7 | x-ray: `no maps registered`, порожній граф | на свіжій установці немає карти сервісів `trial-triage-services` | очікувана поведінка, на доступ не впливає (див. `releases/xray.yaml`); карту можна завантажити окремо |
+| 8 | `HelmRelease ego` не готовий | чарт `ego:0.8.3` відсутній у ghcr.io | проблема upstream |
+| 9 | `make run` падав | `sudo` для інсталятора OpenTofu; обрив з'єднання під час завантаження `kubectl-ate` | `brew install opentofu`; повторний запуск (ідемпотентний) |
+
+Побічно: `.env` і `bootstrap/abox-config` (kubeconfig) додано в `.gitignore`.
+
+### Команди
+
+```bash
+set -a; source .env; set +a        # GEMINI_API_KEY, GITHUB_PERSONAL_ACCESS_TOKEN, OPENAI_API_KEY (поза git)
+make run                            # кластер, Flux, секрети, AX і Studio (лог: /tmp/setup.log)
+kubectl --context kind-abox -n xray logs deploy/xray -c xray | grep -A4 'X-Ray: no working admin'
+XRAY_ADMIN_TOKEN=xat_... make alwayson-xray
+make seed                           # ConfigMap alwayson-ca та інші секрети (ідемпотентно)
+kubectl --context kind-abox -n alwayson port-forward svc/alwayson 8090   # http://localhost:8090
+
+# релізи з власного форка: тег v* → CI → ghcr.io/olhahrymhack/abox/releases-ax-studio
+git tag v1.10.8 && git push origin v1.10.8
+cd bootstrap && TF_VAR_oci_registry=oci://ghcr.io/olhahrymhack/abox tofu apply -auto-approve
+```
+
+### Перевірка: чат alwayson
+
+Запитання: k8s (pods у `devlog`), gh (`OlhaHrymhack/DevLog` і `triageagent-dev/alwayson`), x-ray (recall).
+Результат: k8s ✅; gh для `triageagent-dev` ✅; gh для `OlhaHrymhack/DevLog` ❌ (п. 4); x-ray відповідає, але порожній (п. 7).
+
+![alwayson UI, чат](docs/lab4/alwayson-ui-chat.jpg)
+
+### AX і AX Studio
+
+AX це **середовище запуску** агентів, а не агент: `Task` = ізольований актор (gVisor) на Agent Substrate. Компоненти: `ax` (CLI), `ax-server` (gRPC API; стан у PostgreSQL, а не в CRD/etcd; сам узгоджує стан з Substrate) і `ax-runner` (точка входу в кожному завданні). Ресурси: `Task`, `Workspace`, `Gateway` (мережеві правила й підстановка ключів так, що агент їх не бачить), `WorkerPool` (запас воркерів, у нас `ax-pool` на 2 воркери). AX Studio це локальний веб-інтерфейс до `ax-server` (читає kubeconfig, нічого в ньому не змінює).
+
+alwayson (тріаж) і AX доповнюють одне одного: alwayson відповідає «що зламалось і наскільки серйозно», AX «де і як безпечно запустити агента».
+
+![AX Studio: Home, завдання alwayson, simple-task і власне завдання з Studio](docs/lab4/ax-studio.png)
+
+У Studio видно три завдання: `alwayson` (на arm64 запускається, але команда всередині падає, див. п. 5), `simple-task` (sample sandbox, працює) і моє завдання `5-always-on-agent-735f`, створене кнопкою «New task» (на паузі).
+
+### Sample sandbox (`google/ax`, `examples/simple.yaml`)
+
+```bash
+ax apply -f simple.yaml            # Task simple-task (спочатку Suspended)
+ax resume task simple-task         # Running
+ax ssh simple-task -- uname -a     # Linux actor 4.19.0-gvisor ... aarch64 (ядро хоста 7.0.14)
+ax ssh simple-task -- sh -c 'echo "checkpoint test" > /workspace/marker.txt'
+ax suspend task simple-task        # checkpoint
+ax resume task simple-task
+ax ssh simple-task -- cat /workspace/marker.txt   # файл пережив паузу
+```
+
+Що показано: ізоляція (власне ядро gVisor), життєвий цикл (apply → resume → suspend → resume), збереження стану між паузами, `ax ssh` у пісочницю.
+
 ## Contributing
 
 See [CONTRIBUTING.md](./CONTRIBUTING.md).

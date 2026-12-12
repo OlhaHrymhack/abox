@@ -1,0 +1,76 @@
+# DevLog (github.com/OlhaHrymhack/DevLog) in the abox cluster, live mode.
+# Image is built locally and loaded into kind (no registry):
+#   docker build -t devlog:local <DevLog checkout> && kind load docker-image devlog:local --name abox
+# The OpenAI key is a Secret that is never committed (made from $OPENAI_API_KEY):
+#   kubectl --context kind-abox -n devlog create secret generic devlog-openai --from-literal=OPENAI_API_KEY="$OPENAI_API_KEY"
+#   kubectl --context kind-abox apply -f devlog/k8s.yaml
+#   kubectl --context kind-abox -n devlog port-forward svc/devlog 3100:3000
+# Live mode: OpenAI receives the prompts and task data the agents read.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: devlog
+---
+# SQLite lives here (/app/data/devlog.db), so tasks survive a pod restart.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: devlog-data
+  namespace: devlog
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: devlog
+  namespace: devlog
+  labels: {app.kubernetes.io/name: devlog}
+spec:
+  replicas: 1 # SQLite on one volume: one replica
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app.kubernetes.io/name: devlog}
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: devlog}
+    spec:
+      securityContext: {runAsNonRoot: true, runAsUser: 1000, runAsGroup: 1000, fsGroup: 1000, seccompProfile: {type: RuntimeDefault}}
+      containers:
+        - name: devlog
+          image: devlog:local
+          imagePullPolicy: Never
+          env:
+            - {name: AI_MODE, value: live}
+            # shared cap on AI runs; without it a live key is billed per click, unbounded
+            - {name: AGENT_QUOTA, value: "on"}
+            - {name: DATABASE_URL, value: "file:/app/data/devlog.db"}
+            - name: OPENAI_API_KEY
+              valueFrom:
+                secretKeyRef: {name: devlog-openai, key: OPENAI_API_KEY}
+          ports:
+            - {name: http, containerPort: 3000}
+          readinessProbe: {httpGet: {path: /, port: http}, periodSeconds: 10}
+          livenessProbe: {httpGet: {path: /, port: http}, initialDelaySeconds: 30, periodSeconds: 20}
+          resources:
+            requests: {cpu: 50m, memory: 192Mi}
+            limits: {memory: 512Mi}
+          securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: ["ALL"]}}
+          volumeMounts:
+            - {name: data, mountPath: /app/data}
+      volumes:
+        - name: data
+          persistentVolumeClaim: {claimName: devlog-data}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: devlog
+  namespace: devlog
+spec:
+  selector: {app.kubernetes.io/name: devlog}
+  ports:
+    - {name: http, port: 3000, targetPort: http}

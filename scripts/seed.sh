@@ -232,7 +232,8 @@ fi
 # "x509: certificate signed by unknown authority". releases/alwayson.yaml mounts it.
 roots=/etc/ssl/certs/ca-certificates.crt
 [ -r "$roots" ] || roots=/etc/ssl/cert.pem
+# server-side: a client-side apply would copy the whole bundle into an annotation (256 KiB cap)
 kubectl -n alwayson create configmap alwayson-ca --from-file=ca-certificates.crt="$roots" \
-  --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+  --dry-run=client -o yaml | kubectl apply --server-side -f - >/dev/null
 
 log "done"
