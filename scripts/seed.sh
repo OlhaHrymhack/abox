@@ -227,4 +227,12 @@ if ! have ax-system alwayson-ate-xray; then
   kubectl -n ax-system label secret alwayson-ate-xray ax.io/credential=true >/dev/null
 fi
 
+# alwayson-ca: root certificates for the alwayson Deployment. Its busybox image
+# has none, so every outbound HTTPS call (Gemini, GitHub) fails with
+# "x509: certificate signed by unknown authority". releases/alwayson.yaml mounts it.
+roots=/etc/ssl/certs/ca-certificates.crt
+[ -r "$roots" ] || roots=/etc/ssl/cert.pem
+kubectl -n alwayson create configmap alwayson-ca --from-file=ca-certificates.crt="$roots" \
+  --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+
 log "done"

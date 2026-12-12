@@ -34,3 +34,14 @@ spec:
   upgrade:
     remediation:
       retries: -1
+  # The image is busybox: no root certificates, so outbound HTTPS from the
+  # Deployment fails (x509: unknown authority). Mount the alwayson-ca ConfigMap
+  # (made by scripts/seed.sh) and point SSL_CERT_FILE at it.
+  postRenderers:
+    - kustomize:
+        patches:
+          - target: {kind: Deployment, name: alwayson}
+            patch: |
+              - {op: add, path: /spec/template/spec/volumes/-, value: {name: ca, configMap: {name: alwayson-ca}}}
+              - {op: add, path: /spec/template/spec/containers/0/volumeMounts/-, value: {name: ca, mountPath: /etc/ssl/alwayson, readOnly: true}}
+              - {op: add, path: /spec/template/spec/containers/0/env, value: [{name: SSL_CERT_FILE, value: /etc/ssl/alwayson/ca-certificates.crt}]}
